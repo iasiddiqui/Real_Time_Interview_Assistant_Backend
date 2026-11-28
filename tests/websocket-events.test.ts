@@ -56,7 +56,7 @@ describe("session cleanup / memory", () => {
       candidateSummary: "",
     });
 
-    for (let i = 0; i < 7; i++) {
+    for (let i = 0; i < 15; i++) {
       ctx.addExchange({
         questionId: String(i),
         question: `Q${i}`,
@@ -65,9 +65,9 @@ describe("session cleanup / memory", () => {
       });
     }
 
-    expect(ctx.getHistory()).toHaveLength(7);
-    expect(ctx.getLlmHistory()).toHaveLength(5);
-    expect(ctx.getLlmHistory()[0].question).toBe("Q2");
+    expect(ctx.getHistory()).toHaveLength(15);
+    expect(ctx.getLlmHistory()).toHaveLength(12);
+    expect(ctx.getLlmHistory()[0].question).toBe("Q3");
 
     ctx.clearAll();
     expect(ctx.getHistory()).toHaveLength(0);

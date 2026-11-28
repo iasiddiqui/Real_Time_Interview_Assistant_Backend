@@ -23,12 +23,11 @@ describe("classifyQuestion", () => {
     expect(q).not.toBeNull();
   });
 
-  it("ignores bare greetings but answers real spoken questions", () => {
-    expect(classifyQuestion("Hello.")).toBeNull();
-    expect(classifyQuestion("Hello?")).toBeNull();
-    expect(classifyQuestion("Thank you")).toBeNull();
-    expect(classifyQuestion("Okay")).toBeNull();
-    // Short but real questions should still fire (demo / Meet speech)
+  it("answers greetings and real spoken questions", () => {
+    expect(classifyQuestion("Hello.")).not.toBeNull();
+    expect(classifyQuestion("Hello?")).not.toBeNull();
+    expect(classifyQuestion("Thank you")).not.toBeNull();
+    expect(classifyQuestion("What's up?")).not.toBeNull();
     expect(classifyQuestion("How are you?")).not.toBeNull();
     expect(classifyQuestion("What is Java?")).not.toBeNull();
   });
@@ -38,9 +37,7 @@ describe("classifyQuestion", () => {
     expect(classifyQuestion("Explain the")).toBeNull();
   });
 
-  it("ignores weak polite fragments that caused false answers", () => {
-    expect(classifyQuestion("Could you please?")).toBeNull();
-    expect(classifyQuestion("Could you please")).toBeNull();
+  it("ignores ASR garbage ellipsis fragments", () => {
     expect(classifyQuestion("Could you please... Your artist item?")).toBeNull();
   });
 
@@ -139,20 +136,20 @@ describe("QuestionDetectorService", () => {
     expect(result!.question.toLowerCase()).toContain("python");
   });
 
-  it("detects after a prior Hi greeting in the same session buffer", () => {
+  it("answers Hi greeting then a follow-up question", () => {
     const detector = new QuestionDetectorService({
       debounceMs: 0,
       finalFallbackMs: 0,
     });
-    expect(
-      detector.ingest({
-        text: "Hi.",
-        isFinal: true,
-        speechFinal: false,
-        utteranceEnd: false,
-        now: 1,
-      }),
-    ).toBeNull();
+    const hi = detector.ingest({
+      text: "Hi.",
+      isFinal: true,
+      speechFinal: false,
+      utteranceEnd: false,
+      now: 1,
+    });
+    expect(hi).not.toBeNull();
+    expect(hi!.question.toLowerCase()).toContain("hi");
 
     const result = detector.ingest({
       text: "What is Python?",

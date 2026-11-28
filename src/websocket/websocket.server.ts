@@ -25,18 +25,26 @@ import {
 
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_BINARY_BYTES = 64 * 1024;
-const MAX_MESSAGES_PER_SECOND = 80;
+/** Control JSON only — audio is continuous and must not share this budget */
+const MAX_CONTROL_PER_SECOND = 40;
+/**
+ * PCM frames ~50/s per stream. Meet+mic dual capture ≈ 100/s.
+ * Allow headroom so normal listening never trips RATE_LIMIT.
+ */
+const MAX_BINARY_PER_SECOND = 250;
 
 interface RateBucket {
   count: number;
   windowStart: number;
+  warned: boolean;
 }
 
 export class InterviewWebSocketServer {
   private readonly wss: WebSocketServer;
   private readonly sessions = new Map<WebSocket, SessionState>();
   private readonly pipelines = new Map<string, InterviewSessionPipeline>();
-  private readonly rate = new Map<WebSocket, RateBucket>();
+  private readonly binaryRate = new Map<WebSocket, RateBucket>();
+  private readonly controlRate = new Map<WebSocket, RateBucket>();
 
   constructor(server: Server) {
     this.wss = new WebSocketServer({
@@ -110,16 +118,28 @@ export class InterviewWebSocketServer {
     };
   }
 
-  private checkRate(ws: WebSocket): boolean {
+  private checkRate(
+    map: Map<WebSocket, RateBucket>,
+    ws: WebSocket,
+    limit: number,
+  ): { ok: boolean; shouldWarn: boolean } {
     const now = Date.now();
-    const bucket = this.rate.get(ws) ?? { count: 0, windowStart: now };
+    const bucket = map.get(ws) ?? {
+      count: 0,
+      windowStart: now,
+      warned: false,
+    };
     if (now - bucket.windowStart >= 1000) {
       bucket.count = 0;
       bucket.windowStart = now;
+      bucket.warned = false;
     }
     bucket.count += 1;
-    this.rate.set(ws, bucket);
-    return bucket.count <= MAX_MESSAGES_PER_SECOND;
+    map.set(ws, bucket);
+    if (bucket.count <= limit) return { ok: true, shouldWarn: false };
+    const shouldWarn = !bucket.warned;
+    bucket.warned = true;
+    return { ok: false, shouldWarn };
   }
 
   private async onMessage(
@@ -132,18 +152,32 @@ export class InterviewWebSocketServer {
 
     session.lastActivityAt = Date.now();
 
-    if (!this.checkRate(ws)) {
-      sendEvent(ws, session.id, ServerEvent.ERROR, {
-        code: "RATE_LIMIT",
-        message: "Too many messages. Slow down audio/control traffic.",
-        recoverable: true,
-      });
+    if (isBinary) {
+      const rate = this.checkRate(this.binaryRate, ws, MAX_BINARY_PER_SECOND);
+      if (!rate.ok) {
+        if (rate.shouldWarn) {
+          sendEvent(ws, session.id, ServerEvent.ERROR, {
+            code: "RATE_LIMIT",
+            message: "Audio stream too fast. Dropping excess frames briefly.",
+            recoverable: true,
+          });
+        }
+        return;
+      }
+      if (session.role === "overlay") return;
+      await this.handleBinaryAudio(session, data);
       return;
     }
 
-    if (isBinary) {
-      if (session.role === "overlay") return;
-      await this.handleBinaryAudio(session, data);
+    const control = this.checkRate(this.controlRate, ws, MAX_CONTROL_PER_SECOND);
+    if (!control.ok) {
+      if (control.shouldWarn) {
+        sendEvent(ws, session.id, ServerEvent.ERROR, {
+          code: "RATE_LIMIT",
+          message: "Too many control messages. Slow down.",
+          recoverable: true,
+        });
+      }
       return;
     }
 
@@ -215,6 +249,21 @@ export class InterviewWebSocketServer {
       return;
     }
 
+    // New clients prefix 1 byte: 0=interviewer, 1=candidate mic (memory only)
+    if (buffer.byteLength >= 2) {
+      const channel = buffer[0];
+      const pcm = buffer.subarray(1);
+      if (channel === 1) {
+        pipeline.sendCandidateAudio(pcm);
+        return;
+      }
+      if (channel === 0) {
+        pipeline.sendAudio(pcm);
+        return;
+      }
+    }
+
+    // Legacy raw PCM (no channel byte)
     pipeline.sendAudio(buffer);
   }
 
@@ -457,7 +506,8 @@ export class InterviewWebSocketServer {
     overlayHub.clearPrimary(session.id);
     overlayHub.removeWatcher(ws);
     this.sessions.delete(ws);
-    this.rate.delete(ws);
+    this.binaryRate.delete(ws);
+    this.controlRate.delete(ws);
     logger.info("Session cleaned up", { sessionId: session.id, reason });
   }
 }

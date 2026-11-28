@@ -92,35 +92,39 @@ export class LlmService {
         handlers.onToken(token);
       }
 
+      if (signal?.aborted) {
+        handlers.onComplete("");
+        return;
+      }
+
       let answer = sanitizeAnswer(full.trim());
-      if ((!answer || isGarbageAnswer(answer)) && !signal?.aborted) {
+      if (!answer || isGarbageAnswer(answer)) {
         logger.warn("Groq stream empty/garbage; retrying non-stream", {
           preview: full.slice(0, 80),
         });
         const fallback = sanitizeAnswer(await this.nonStreamAnswer(input, signal));
+        if (signal?.aborted) {
+          handlers.onComplete("");
+          return;
+        }
         if (fallback && !isGarbageAnswer(fallback)) {
-          if (!sawFirst) {
-            handlers.onFirstToken?.();
-            handlers.onToken(fallback);
-          }
-          // onComplete always carries the clean text; UI replaces streamed garbage
+          // onComplete replaces any streamed junk in the UI
           handlers.onComplete(fallback);
           return;
         }
-        if (!answer) {
-          handlers.onError(
-            new Error(
-              "Model returned an empty answer. Try again, or set GROQ_MODEL to another Groq chat model.",
-            ),
-          );
-          return;
-        }
+        handlers.onError(
+          new Error(
+            "Model returned an empty or broken answer. Ask the question again clearly.",
+          ),
+        );
+        handlers.onComplete("");
+        return;
       }
 
       handlers.onComplete(answer);
     } catch (err) {
       if (signal?.aborted || isAbortError(err)) {
-        handlers.onComplete(full.trim());
+        handlers.onComplete("");
         return;
       }
       const error = err instanceof Error ? err : new Error(String(err));
@@ -172,20 +176,27 @@ function sanitizeAnswer(text: string): string {
     .trim();
 }
 
-/** Catches broken fragments like "I that you please" */
+/** Catches broken fragments like "I that you please" / "I apologize my Since specific about" */
 function isGarbageAnswer(text: string): boolean {
   const t = text.trim();
   if (!t) return true;
   const words = t.split(/\s+/).filter(Boolean);
-  if (words.length < 6 && !/[.?!]$/.test(t)) return true;
+  if (words.length < 8 && !/[.?!]$/.test(t)) return true;
   if (/^i\s+that\s+you/i.test(t)) return true;
   if (/^(i|you|please|that|could|can)(\s+(i|you|please|that|could|can)){1,4}$/i.test(t)) {
     return true;
   }
-  // Mostly function words / nonsense short string
-  if (words.length <= 5 && !/\b(is|are|fastapi|python|sql|react|api|database|project)\b/i.test(t)) {
+  // Capitalized mid-sentence junk ("my Since specific") without real punctuation flow
+  if (words.length <= 12 && /(?:^|\s)[a-z]+(?:\s+[A-Z][a-z]+){2,}/.test(t) && !/[.?!]/.test(t)) {
+    return true;
+  }
+  // Mostly function / apology filler with no technical content
+  if (words.length <= 10) {
     const content = words.filter(
-      (w) => !/^(i|you|me|my|the|a|an|to|of|and|or|please|could|can|that|this|it)$/i.test(w),
+      (w) =>
+        !/^(i|you|me|my|the|a|an|to|of|and|or|please|could|can|that|this|it|about|since|specific|apologize|sorry|am|is|are)$/i.test(
+          w,
+        ),
     );
     if (content.length <= 1) return true;
   }

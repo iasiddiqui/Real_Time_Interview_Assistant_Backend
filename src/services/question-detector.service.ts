@@ -27,8 +27,9 @@ const DEFAULT_CONFIG: QuestionDetectorConfig = {
   // Wait longer so "What is Java?" is not committed while the speaker continues
   debounceMs: 1100,
   finalFallbackMs: 1800,
-  minChars: 12,
-  minWords: 3,
+  // Allow short turns like "Hello" / "Hi" / "What's up?"
+  minChars: 2,
+  minWords: 1,
   // Only suppress near-echoes of the same utterance (not re-asks minutes later)
   duplicateSimilarity: 0.92,
   duplicateWindowMs: 8_000,
@@ -201,8 +202,8 @@ export class QuestionDetectorService {
 
     const decision = classifyQuestion(candidate, this.config);
     if (!decision) {
-      // Drop greetings / noise so they cannot poison the next question
-      if (isDisposableNoise(candidate) || !looksIncomplete(candidate)) {
+      // Clear finished noise only; keep incomplete speech for the next chunk
+      if (!looksIncomplete(candidate)) {
         this.buffer = "";
       }
       return null;
@@ -291,28 +292,14 @@ function classifySingle(
   const lower = text.toLowerCase().replace(/[?.!,…]+$/g, "").trim();
   const words = lower.split(/\s+/).filter(Boolean);
 
-  const instructionEarly = INSTRUCTION_VERBS.test(lower);
-  // Clear spoken questions ("How are you?", "What is Java?") need only 2 words
-  const minWords =
-    hasQuestionMark || instructionEarly
-      ? Math.min(2, config.minWords)
-      : config.minWords;
-  if (text.length < Math.min(6, config.minChars) || words.length < minWords) {
+  if (text.length < config.minChars || words.length < config.minWords) {
     return null;
   }
 
-  // Drop bare greetings ("Hello", "Hi?") — but answer real asked questions
-  if (isBareGreeting(lower, words, hasQuestionMark)) return null;
-  if (!hasQuestionMark && SMALL_TALK.has(lower)) return null;
-  if (!hasQuestionMark && isPureSmallTalk(lower, words)) return null;
-  if (!hasQuestionMark && words.length <= 4 && CASUAL_MEETING.test(lower)) {
-    return null;
-  }
-  if (isWeakPolitePrompt(text)) return null;
+  // Only skip empty noise / cut-off ASR — answer greetings, small talk, any topic/language
   if (looksLikeAsrGarbage(text)) return null;
-  // Keep incomplete only for obvious cutoffs without "?"
-  if (!hasQuestionMark && looksIncomplete(text)) return null;
 
+  const instructionEarly = INSTRUCTION_VERBS.test(lower);
   const strongStart = STRONG_STARTERS.test(lower);
   const softModal =
     SOFT_MODAL_STARTERS.test(lower) ||
@@ -322,57 +309,77 @@ function classifySingle(
   const hasContent =
     CONTENT_ACTION.test(lower) ||
     hasTopicNoun(words) ||
-    /\b(sql|react|python|javascript|typescript|java|llm|api|node)\b/i.test(lower);
+    /\b(sql|react|python|javascript|typescript|java|js|ts|llm|api|node)\b/i.test(lower);
   const followUp = FOLLOW_UP.test(lower) && words.length >= 3;
   const substantial = words.length >= 5 && hasContent;
+  const isGreetingOrChat =
+    SMALL_TALK.has(lower) ||
+    isBareGreeting(lower, words, hasQuestionMark) ||
+    isPureSmallTalk(lower, words) ||
+    CASUAL_MEETING.test(lower);
+
+  // Skip mid-sentence cutoffs only — finished short chat like "Hello." still answers
+  if (
+    !hasQuestionMark &&
+    !isGreetingOrChat &&
+    looksIncomplete(text) &&
+    words.length < 4
+  ) {
+    return null;
+  }
 
   let confidence = 0;
   const reasons: string[] = [];
 
-  // Permissive: any clear "?" with 2+ words is a question worth answering
-  if (hasQuestionMark && words.length >= 2) {
-    confidence = Math.max(confidence, 0.72);
+  // Any finished spoken turn is answerable (hello, what's up, interview Q, any language)
+  if (words.length >= 1) {
+    confidence = Math.max(confidence, 0.55);
+    reasons.push("spoken_turn");
+  }
+  if (isGreetingOrChat) {
+    confidence = Math.max(confidence, 0.7);
+    reasons.push("chat_or_greeting");
+  }
+  if (hasQuestionMark && words.length >= 1) {
+    confidence = Math.max(confidence, 0.8);
     reasons.push("heard_question");
   }
   if (knowledgeAsk) {
-    confidence = Math.max(confidence, 0.75);
+    confidence = Math.max(confidence, 0.85);
     reasons.push("knowledge_ask");
   }
   if (hasQuestionMark) {
-    confidence += 0.15;
+    confidence += 0.1;
     reasons.push("question_mark");
   }
   if (strongStart) {
-    confidence += 0.35;
+    confidence += 0.25;
     reasons.push("question_starter");
   }
   if (softModal) {
-    confidence += 0.3;
+    confidence += 0.2;
     reasons.push("modal_request");
   }
   if (instruction) {
-    confidence += 0.35;
+    confidence += 0.25;
     reasons.push("instruction_verb");
   }
   if (followUp) {
-    confidence += 0.15;
+    confidence += 0.1;
     reasons.push("follow_up_cue");
   }
-  // Imperative / interview prompts without "?": "Explain React briefly"
   if (!hasQuestionMark && (instruction || strongStart) && words.length >= 2) {
-    confidence = Math.max(confidence, 0.55);
+    confidence = Math.max(confidence, 0.75);
     reasons.push("spoken_prompt");
   }
-  // Longer substantive turns after a pause — still answer (meeting speech often lacks "?")
-  if (!hasQuestionMark && substantial && (softModal || followUp || strongStart || instruction)) {
-    confidence = Math.max(confidence, 0.5);
+  if (!hasQuestionMark && substantial) {
+    confidence = Math.max(confidence, 0.7);
     reasons.push("substantive_turn");
   }
   if (words.length >= 5) {
     confidence += 0.05;
   }
 
-  // Low bar: prefer answering over missing interviewer questions
   if (confidence < 0.3) {
     return null;
   }
@@ -380,7 +387,7 @@ function classifySingle(
   return {
     question: ensureTerminalPunctuation(
       text,
-      hasQuestionMark || strongStart || softModal || Boolean(instruction),
+      hasQuestionMark || strongStart || softModal || Boolean(instruction) || isGreetingOrChat,
     ),
     confidence: Math.min(confidence, 0.99),
     reason: reasons.join("+") || "heuristic",
@@ -531,6 +538,10 @@ function looksIncomplete(text: string): boolean {
   }
 
   const words = trimmed.split(/\s+/);
+  // Finished short utterances ("Hello.", "Thanks!") are complete
+  if (/[.!]\s*$/.test(trimmed) && words.length <= 4) {
+    return false;
+  }
   if (
     words.length < 3 &&
     !INSTRUCTION_VERBS.test(trimmed) &&

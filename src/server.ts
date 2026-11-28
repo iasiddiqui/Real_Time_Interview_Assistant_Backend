@@ -24,8 +24,8 @@ async function main(): Promise<void> {
   new InterviewWebSocketServer(server);
 
   server.listen(env.BACKEND_PORT, () => {
-    logger.info(`Backend listening on http://localhost:${env.BACKEND_PORT}`);
-    logger.info(`WebSocket endpoint ws://localhost:${env.BACKEND_PORT}/ws`);
+    logger.info(`Backend listening on port ${env.BACKEND_PORT}`);
+    logger.info(`WebSocket endpoint /ws`);
     logger.info(`CORS origin: ${env.FRONTEND_URL}`);
     logger.info(
       `Chat DB (Prisma): ${isDatabaseConfigured() ? "enabled" : "disabled"}`,

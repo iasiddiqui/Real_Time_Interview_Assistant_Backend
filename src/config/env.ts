@@ -8,25 +8,37 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 loadDotenv({ path: path.resolve(__dirname, "../../.env"), override: true });
 
 const envSchema = z.object({
-  DEEPGRAM_API_KEY: z.string().optional().default(""),
-  GROQ_API_KEY: z.string().optional().default(""),
-  GROQ_MODEL: z.string().default("qwen/qwen3.8-27b"),
+  DEEPGRAM_API_KEY: z.string().min(1, "DEEPGRAM_API_KEY is required"),
+  GROQ_API_KEY: z.string().min(1, "GROQ_API_KEY is required"),
+  GROQ_MODEL: z.string().min(1, "GROQ_MODEL is required"),
   FRONTEND_URL: z
     .string()
-    .default("http://localhost:3000")
+    .min(1, "FRONTEND_URL is required")
     .transform((v) => v.trim().replace(/\/$/, "")),
-  BACKEND_PORT: z.coerce.number().int().positive().default(4000),
-  NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
-  /** Neon / Postgres connection string — optional; chats persist when set */
+  BACKEND_PORT: z.coerce.number().int().positive({
+    message: "BACKEND_PORT is required",
+  }),
+  NODE_ENV: z.enum(["development", "production", "test"], {
+    required_error: "NODE_ENV is required",
+  }),
+  /** Neon / Postgres — optional; chats/profiles persist when set */
   DATABASE_URL: z.string().optional().default(""),
-  /** JWT signing secret — required in production */
-  AUTH_SECRET: z.string().min(16).optional().default(""),
+  AUTH_SECRET: z.string().min(16, "AUTH_SECRET is required (min 16 characters)"),
 });
 
 export type AppEnv = z.infer<typeof envSchema>;
 
+/** Render/dashboard env values often include trailing newlines — strip before validate. */
+function trimmedProcessEnv(): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    out[key] = typeof value === "string" ? value.trim() : value;
+  }
+  return out;
+}
+
 function parseEnv(): AppEnv {
-  const parsed = envSchema.safeParse(process.env);
+  const parsed = envSchema.safeParse(trimmedProcessEnv());
   if (!parsed.success) {
     const details = parsed.error.issues
       .map((i) => `${i.path.join(".")}: ${i.message}`)
@@ -36,20 +48,7 @@ function parseEnv(): AppEnv {
   return parsed.data;
 }
 
-const parsedEnv = parseEnv();
-
-if (!parsedEnv.AUTH_SECRET.trim()) {
-  if (parsedEnv.NODE_ENV === "production") {
-    throw new Error(
-      "AUTH_SECRET is required in production (min 16 characters).",
-    );
-  }
-  // Deterministic local-only fallback so login works without extra setup
-  (parsedEnv as { AUTH_SECRET: string }).AUTH_SECRET =
-    "dev-only-auth-secret-change-me";
-}
-
-export const env = parsedEnv;
+export const env = parseEnv();
 
 export function assertProviderKeysForSession(): { deepgram: boolean; groq: boolean } {
   return {

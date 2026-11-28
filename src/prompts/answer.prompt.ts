@@ -8,6 +8,8 @@ export interface AnswerPromptInput {
   candidateSummary?: string;
   mode: AnswerMode;
   history: QaPair[];
+  /** What the candidate already said aloud on their mic (do not contradict) */
+  candidateSpoken?: Array<{ text: string; at: number }>;
   /** Interviewer asked to repeat the previous answer */
   isRepeatRequest?: boolean;
 }
@@ -16,8 +18,8 @@ function modeInstructions(mode: AnswerMode): string {
   switch (mode) {
     case "concise":
       return `Answer mode: CONCISE.
-- Target 45-70 words.
-- Prefer 2-4 short sentences.
+- For greetings/small talk: 1 short friendly sentence is enough.
+- For real questions: target 45-70 words, 2-4 short sentences.
 - No bullet lists unless essential.
 - Lead with the direct answer immediately.`;
     case "detailed":
@@ -37,28 +39,84 @@ function modeInstructions(mode: AnswerMode): string {
 }
 
 function formatHistory(history: QaPair[]): string {
-  if (!history.length) return "None.";
-  return history
-    .slice(-5)
-    .map(
-      (item, index) =>
-        `${index + 1}. Q: ${item.question}\n   A: ${item.answer.slice(0, 500)}`,
-    )
+  if (!history.length) return "None yet — this is the first turn.";
+  const pairs = history.slice(-12);
+  return pairs
+    .map((item, index) => {
+      const isLatest = index === pairs.length - 1;
+      // Keep more of recent answers so follow-ups stay accurate
+      const maxAnswer = isLatest ? 1500 : index >= pairs.length - 3 ? 1000 : 600;
+      const answer =
+        item.answer.length > maxAnswer
+          ? `${item.answer.slice(0, maxAnswer)}…`
+          : item.answer;
+      const tag = isLatest ? " (LATEST — use this for follow-ups)" : "";
+      return `${index + 1}.${tag}\n   Q: ${item.question}\n   A: ${answer}`;
+    })
     .join("\n");
+}
+
+function formatCandidateSpoken(
+  lines: Array<{ text: string; at: number }> | undefined,
+): string {
+  if (!lines?.length) return "None captured yet.";
+  return lines
+    .slice(-12)
+    .map((item, index) => `${index + 1}. ${item.text}`)
+    .join("\n");
+}
+
+function looksLikeFollowUp(question: string): boolean {
+  const q = question.toLowerCase().replace(/[?.!,…]+$/g, "").trim();
+  if (!q) return false;
+  if (
+    /^(why|how|what about|and|also|same|more|continue|go on|example|examples)\b/.test(
+      q,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\b(that|this|it|those|these|them|earlier|previous|same|above)\b/.test(q) &&
+    q.split(/\s+/).length <= 12
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function buildAnswerUserPrompt(input: AnswerPromptInput): string {
   const summary = input.candidateSummary?.trim() || "Not provided.";
   const resume = input.resume.trim() || "Not provided.";
   const jd = input.jobDescription.trim() || "Not provided.";
+  const last = input.history[input.history.length - 1];
+  const followUp =
+    Boolean(last) &&
+    (input.isRepeatRequest || looksLikeFollowUp(input.question));
+
   const repeatBlock = input.isRepeatRequest
     ? `
-The interviewer asked you to REPEAT. Re-answer the previous technical question from history more clearly. Do not say only "please repeat". Give the full improved answer again.
+The interviewer asked you to REPEAT. Re-answer the previous question from history more clearly. Do not say only "please repeat". Give the full improved answer again.
 `
     : "";
 
+  const followUpBlock =
+    followUp && last
+      ? `
+This looks like a FOLLOW-UP. Stay on the same topic as the LATEST Q&A below.
+Latest question was: ${last.question}
+Your latest answer was: ${last.answer.slice(0, 1200)}
+Continue from that — do not switch topics or contradict it.
+`
+      : `
+Use Recent Q&A as memory. If this relates to something already answered, stay consistent and build on it.
+`;
+
   return `${modeInstructions(input.mode)}
-${repeatBlock}
+${repeatBlock}${followUpBlock}
+Answer anything they said: greetings, chat, or interview questions. Match their language when possible.
+If the text is unintelligible, say you did not catch it and ask them to repeat.
+
 Candidate summary:
 ${summary}
 
@@ -68,13 +126,16 @@ ${resume}
 Job description:
 ${jd}
 
-Recent interview Q&A (for follow-ups and repeats):
+Recent AI-suggested Q&A memory (oldest → newest). Follow-ups refer to these answers:
 ${formatHistory(input.history)}
 
-Current interviewer question:
+What the CANDIDATE already said out loud (from their microphone — ground truth). Prefer consistency with this over inventing new stories:
+${formatCandidateSpoken(input.candidateSpoken)}
+
+Current interviewer spoken line:
 ${input.question}
 
-Write the suggested spoken answer for THIS question only, in clear fluent English.`;
+Write the suggested spoken reply for THIS line only. Complete sentences. No fragments. Stay consistent with Q&A memory and what the candidate already said aloud.`;
 }
 
 /** Soft politeness / "say again" with no technical content */

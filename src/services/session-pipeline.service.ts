@@ -19,6 +19,8 @@ import {
  */
 export class InterviewSessionPipeline {
   private deepgram: DeepgramLiveService | null = null;
+  /** Separate STT for candidate mic — remember only, never answer */
+  private candidateDeepgram: DeepgramLiveService | null = null;
   private readonly detector = new QuestionDetectorService();
   private readonly context = new AnswerContextService();
   private llm: LlmService | null = null;
@@ -27,6 +29,7 @@ export class InterviewSessionPipeline {
   private answering = false;
   /** Monotonic id so stale LLM streams can never overwrite a newer question */
   private generationSeq = 0;
+  private candidateSpeechBuffer = "";
 
   constructor(private readonly session: SessionState) {
     this.context.setContext(session.context);
@@ -62,6 +65,18 @@ export class InterviewSessionPipeline {
     await this.deepgram.connect(audio);
     this.session.deepgram = this.deepgram;
 
+    // Always ready for optional candidate-mic channel (Meet/PC dual capture)
+    this.candidateDeepgram = new DeepgramLiveService(
+      (result) => this.onCandidateTranscript(result),
+      (error) => {
+        logger.warn("Candidate mic Deepgram error", {
+          sessionId: this.session.id,
+          message: error.message,
+        });
+      },
+    );
+    await this.candidateDeepgram.connect(audio);
+
     if (env.GROQ_API_KEY?.trim()) {
       this.llm = new LlmService();
     }
@@ -79,6 +94,12 @@ export class InterviewSessionPipeline {
   sendAudio(chunk: Buffer): void {
     if (this.stopped) return;
     this.deepgram?.sendAudio(chunk);
+  }
+
+  /** Candidate mic PCM — transcribed for memory only (no question answers) */
+  sendCandidateAudio(chunk: Buffer): void {
+    if (this.stopped) return;
+    this.candidateDeepgram?.sendAudio(chunk);
   }
 
   async cancelGeneration(reason: string): Promise<void> {
@@ -114,10 +135,46 @@ export class InterviewSessionPipeline {
     await this.deepgram?.close();
     this.deepgram = null;
     this.session.deepgram = null;
+    await this.candidateDeepgram?.close();
+    this.candidateDeepgram = null;
     this.detector.reset();
     this.context.clearAll();
     this.session.history = [];
+    this.candidateSpeechBuffer = "";
     void markSessionStopped(this.session.id);
+  }
+
+  private onCandidateTranscript(result: {
+    text: string;
+    isFinal: boolean;
+    speechFinal: boolean;
+    utteranceEnd: boolean;
+  }): void {
+    if (this.stopped) return;
+    if (result.text && result.isFinal) {
+      this.candidateSpeechBuffer = [
+        this.candidateSpeechBuffer,
+        result.text.trim(),
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .trim();
+      sendEvent(this.session.ws, this.session.id, ServerEvent.TRANSCRIPT_FINAL, {
+        text: result.text,
+        speaker: "you",
+      });
+    }
+    if (result.speechFinal || result.utteranceEnd) {
+      const spoken = this.candidateSpeechBuffer.trim();
+      this.candidateSpeechBuffer = "";
+      if (spoken) {
+        this.context.addCandidateSpoken(spoken);
+        logger.info("Remembered candidate spoken answer", {
+          sessionId: this.session.id,
+          chars: spoken.length,
+        });
+      }
+    }
   }
 
   private onTranscript(result: {
@@ -132,6 +189,7 @@ export class InterviewSessionPipeline {
       sendEvent(this.session.ws, this.session.id, ServerEvent.TRANSCRIPT_INTERIM, {
         text: result.text,
         speechFinal: result.speechFinal,
+        speaker: "interviewer",
       });
       if (!this.answering) {
         sendEvent(this.session.ws, this.session.id, ServerEvent.STATUS_CHANGED, {
@@ -144,6 +202,7 @@ export class InterviewSessionPipeline {
     if (result.text && result.isFinal) {
       sendEvent(this.session.ws, this.session.id, ServerEvent.TRANSCRIPT_FINAL, {
         text: result.text,
+        speaker: "interviewer",
       });
     }
 
@@ -303,6 +362,7 @@ export class InterviewSessionPipeline {
         candidateSummary: this.session.context.candidateSummary,
         mode: this.session.answerMode,
         history: this.context.getLlmHistory(),
+        candidateSpoken: this.context.getCandidateSpoken(),
         isRepeatRequest,
       },
       {
@@ -372,17 +432,18 @@ export class InterviewSessionPipeline {
     this.answering = false;
     this.generationAbort = null;
 
+    const cleanAnswer = fullAnswer.trim();
     sendEvent(this.session.ws, this.session.id, ServerEvent.ANSWER_COMPLETED, {
       questionId,
-      answer: fullAnswer,
+      answer: cleanAnswer,
       cancelled: false,
     });
 
-    if (fullAnswer) {
+    if (cleanAnswer) {
       const pair = {
         questionId,
         question,
-        answer: fullAnswer,
+        answer: cleanAnswer,
         createdAt: completedAt,
       };
       this.context.addExchange(pair);
@@ -391,7 +452,7 @@ export class InterviewSessionPipeline {
         sessionId: this.session.id,
         questionId,
         question,
-        answer: fullAnswer,
+        answer: cleanAnswer,
         createdAt: completedAt,
         userId: this.session.userId,
       });

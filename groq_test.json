@@ -1,0 +1,1 @@
+{"model":"qwen/qwen3.8-27b","temperature":0.3,"max_tokens":400,"reasoning_effort":"none","messages":[{"role":"system","content":"Answer in clear fluent English. Return only the spoken answer."},{"role":"user","content":"Current interviewer question:\nWhat is JS?\n\nWrite a concise spoken answer."}]}
