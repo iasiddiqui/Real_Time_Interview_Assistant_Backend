@@ -1,0 +1,59 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// App user / candidate (login + create account)
+model User {
+  id           String        @id @default(uuid())
+  email        String        @unique
+  name         String?
+  passwordHash String        @map("password_hash")
+  createdAt    DateTime      @default(now()) @map("created_at")
+  updatedAt    DateTime      @updatedAt @map("updated_at")
+  chats        SessionChat[]
+  contexts     UserContext[]
+
+  @@index([createdAt(sort: Desc)])
+  @@map("users")
+}
+
+/// Saved resume / JD profiles the user can select after login
+model UserContext {
+  id               String   @id @default(uuid())
+  userId           String   @map("user_id")
+  title            String   @default("My profile")
+  resume           String   @default("")
+  jobDescription   String   @default("") @map("job_description")
+  candidateSummary String   @default("") @map("candidate_summary")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, updatedAt(sort: Desc)], map: "idx_context_user_updated")
+  @@map("user_contexts")
+}
+
+/// One row = one Q&A turn. Same session_id groups a full interview.
+model SessionChat {
+  id         String   @id @default(uuid())
+  sessionId  String   @map("session_id")
+  userId     String?  @map("user_id")
+  questionId String   @map("question_id")
+  question   String
+  answer     String   @default("")
+  status     String   @default("active")
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+  user       User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([sessionId, createdAt(sort: Asc)], map: "idx_chat_session_created")
+  @@index([userId, updatedAt(sort: Desc)], map: "idx_chat_user_updated")
+  @@index([updatedAt(sort: Desc)], map: "idx_chat_updated")
+  @@index([sessionId, questionId], map: "idx_chat_session_question")
+  @@map("session_chats")
+}
