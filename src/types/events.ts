@@ -122,11 +122,19 @@ export type ServerMessage =
     })
   | (ServerMessageBase & {
       type: "TRANSCRIPT_INTERIM";
-      payload: { text: string; speechFinal?: boolean };
+      payload: {
+        text: string;
+        speechFinal?: boolean;
+        speaker?: "interviewer" | "you";
+      };
     })
   | (ServerMessageBase & {
       type: "TRANSCRIPT_FINAL";
-      payload: { text: string; utteranceId?: string };
+      payload: {
+        text: string;
+        utteranceId?: string;
+        speaker?: "interviewer" | "you";
+      };
     })
   | (ServerMessageBase & {
       type: "QUESTION_DETECTED";
