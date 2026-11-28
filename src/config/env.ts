@@ -11,7 +11,10 @@ const envSchema = z.object({
   DEEPGRAM_API_KEY: z.string().optional().default(""),
   GROQ_API_KEY: z.string().optional().default(""),
   GROQ_MODEL: z.string().default("qwen/qwen3.8-27b"),
-  FRONTEND_URL: z.string().default("http://localhost:3000"),
+  FRONTEND_URL: z
+    .string()
+    .default("http://localhost:3000")
+    .transform((v) => v.trim().replace(/\/$/, "")),
   BACKEND_PORT: z.coerce.number().int().positive().default(4000),
   NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
   /** Neon / Postgres connection string — optional; chats persist when set */
