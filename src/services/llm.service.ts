@@ -39,6 +39,11 @@ export class LlmService {
     };
   }
 
+  /**
+   * Uses non-stream completion for reliability (stream was truncating to
+   * fragments like "Wi-Fi a." / "Good afternoon. It a"), then pushes the
+   * full text to the UI as tokens so the panel still updates live.
+   */
   async streamAnswer(
     input: AnswerPromptInput,
     handlers: StreamAnswerHandlers,
@@ -49,69 +54,25 @@ export class LlmService {
       return;
     }
 
-    const { system, user } = this.buildPrompt(input);
-    let full = "";
-    let sawFirst = false;
-
-    // gpt-oss models spend many tokens on hidden reasoning first.
-    // A low max_tokens (e.g. 220) can produce ZERO visible answer content.
-    const maxTokens =
-      input.mode === "detailed" ? 1200 : input.mode === "star" ? 1100 : 900;
-
     try {
-      const stream = await this.client.chat.completions.create(
-        {
-          model: env.GROQ_MODEL,
-          temperature: input.mode === "concise" ? 0.3 : 0.45,
-          max_tokens: maxTokens,
-          stream: true,
-          messages: [
-            { role: "system", content: system },
-            { role: "user", content: user },
-          ],
-          // Avoid hidden-reasoning eating the token budget
-          ...(isGptOssModel(env.GROQ_MODEL)
-            ? { reasoning_effort: "low" as const }
-            : {}),
-          ...(isQwenReasoningModel(env.GROQ_MODEL)
-            ? { reasoning_effort: "none" as const }
-            : {}),
-        },
-        { signal },
-      );
-
-      for await (const chunk of stream) {
-        if (signal?.aborted) break;
-        const token = chunk.choices?.[0]?.delta?.content ?? "";
-        if (!token) continue;
-        if (!sawFirst) {
-          sawFirst = true;
-          handlers.onFirstToken?.();
-        }
-        full += token;
-        handlers.onToken(token);
-      }
-
+      let answer = sanitizeAnswer(await this.completeAnswer(input, signal));
       if (signal?.aborted) {
         handlers.onComplete("");
         return;
       }
 
-      let answer = sanitizeAnswer(full.trim());
-      if (!answer || isGarbageAnswer(answer)) {
-        logger.warn("Groq stream empty/garbage; retrying non-stream", {
-          preview: full.slice(0, 80),
+      if (!answer || isGarbageAnswer(answer, input)) {
+        logger.warn("Groq answer empty/garbage; retrying once", {
+          preview: answer.slice(0, 80),
         });
-        const fallback = sanitizeAnswer(await this.nonStreamAnswer(input, signal));
+        answer = sanitizeAnswer(await this.completeAnswer(input, signal));
         if (signal?.aborted) {
           handlers.onComplete("");
           return;
         }
-        if (fallback && !isGarbageAnswer(fallback)) {
-          // onComplete replaces any streamed junk in the UI
-          handlers.onComplete(fallback);
-          return;
-        }
+      }
+
+      if (!answer || isGarbageAnswer(answer, input)) {
         handlers.onError(
           new Error(
             "Model returned an empty or broken answer. Ask the question again clearly.",
@@ -121,6 +82,15 @@ export class LlmService {
         return;
       }
 
+      handlers.onFirstToken?.();
+      // Chunk so the UI still feels like streaming
+      for (const piece of chunkForUi(answer)) {
+        if (signal?.aborted) {
+          handlers.onComplete("");
+          return;
+        }
+        handlers.onToken(piece);
+      }
       handlers.onComplete(answer);
     } catch (err) {
       if (signal?.aborted || isAbortError(err)) {
@@ -128,21 +98,24 @@ export class LlmService {
         return;
       }
       const error = err instanceof Error ? err : new Error(String(err));
-      logger.error("Groq streaming failed", { message: error.message });
+      logger.error("Groq answer failed", { message: error.message });
       handlers.onError(error);
     }
   }
 
-  private async nonStreamAnswer(
+  private async completeAnswer(
     input: AnswerPromptInput,
     signal?: AbortSignal,
   ): Promise<string> {
     const { system, user } = this.buildPrompt(input);
+    const maxTokens =
+      input.mode === "detailed" ? 1200 : input.mode === "star" ? 1100 : 700;
+
     const completion = await this.client.chat.completions.create(
       {
         model: env.GROQ_MODEL,
-        temperature: 0.3,
-        max_tokens: 900,
+        temperature: input.mode === "concise" ? 0.3 : 0.45,
+        max_tokens: maxTokens,
         stream: false,
         messages: [
           { role: "system", content: system },
@@ -158,8 +131,26 @@ export class LlmService {
       { signal },
     );
 
-    return completion.choices?.[0]?.message?.content?.trim() ?? "";
+    const msg = completion.choices?.[0]?.message;
+    const content = msg?.content?.trim() ?? "";
+    // Some reasoning models put leftover text in other fields — prefer content only
+    return content;
   }
+}
+
+function chunkForUi(text: string): string[] {
+  const parts: string[] = [];
+  const words = text.split(/(\s+)/);
+  let buf = "";
+  for (const w of words) {
+    buf += w;
+    if (buf.length >= 24) {
+      parts.push(buf);
+      buf = "";
+    }
+  }
+  if (buf) parts.push(buf);
+  return parts.length ? parts : [text];
 }
 
 function isAbortError(err: unknown): boolean {
@@ -176,30 +167,50 @@ function sanitizeAnswer(text: string): string {
     .trim();
 }
 
-/** Catches broken fragments like "I that you please" / "I apologize my Since specific about" */
-function isGarbageAnswer(text: string): boolean {
+function isGreetingLike(question: string): boolean {
+  const q = question.toLowerCase().replace(/[?.!,…]+$/g, "").trim();
+  return /^(hi|hello|hey|good (morning|afternoon|evening)|how are you|how're you|what's up|whats up|thank you|thanks)$/i.test(
+    q,
+  );
+}
+
+/** Catches truncated / broken fragments like "Wi-Fi a." or "Good afternoon. It a" */
+function isGarbageAnswer(text: string, input?: AnswerPromptInput): boolean {
   const t = text.trim();
   if (!t) return true;
   const words = t.split(/\s+/).filter(Boolean);
-  if (words.length < 8 && !/[.?!]$/.test(t)) return true;
+  const greetingQ = input ? isGreetingLike(input.question) : false;
+
+  // Dangling endings: "Wi-Fi a." / "... It a" / ends on a tiny stub word
+  if (
+    /\b(a|an|the|to|of|and|or|but|with|for|it|is|are|was|were|my|your|i)\.?$/i.test(
+      t,
+    )
+  ) {
+    return true;
+  }
+
+  const last = words[words.length - 1]?.replace(/[.?!,"']+$/g, "") ?? "";
+  if (last.length <= 1 && words.length <= 8) return true;
+
+  // Technical answers that are tiny stubs
+  if (!greetingQ && words.length < 8) return true;
+
+  // Greetings need at least a short complete sentence
+  if (greetingQ && words.length < 3) return true;
+  if (greetingQ && !/[.!?]$/.test(t) && words.length < 6) return true;
+
+  if (!/[.!?]$/.test(t) && words.length < 12) return true;
+
   if (/^i\s+that\s+you/i.test(t)) return true;
-  if (/^(i|you|please|that|could|can)(\s+(i|you|please|that|could|can)){1,4}$/i.test(t)) {
+  if (
+    /^(i|you|please|that|could|can)(\s+(i|you|please|that|could|can)){1,4}$/i.test(
+      t,
+    )
+  ) {
     return true;
   }
-  // Capitalized mid-sentence junk ("my Since specific") without real punctuation flow
-  if (words.length <= 12 && /(?:^|\s)[a-z]+(?:\s+[A-Z][a-z]+){2,}/.test(t) && !/[.?!]/.test(t)) {
-    return true;
-  }
-  // Mostly function / apology filler with no technical content
-  if (words.length <= 10) {
-    const content = words.filter(
-      (w) =>
-        !/^(i|you|me|my|the|a|an|to|of|and|or|please|could|can|that|this|it|about|since|specific|apologize|sorry|am|is|are)$/i.test(
-          w,
-        ),
-    );
-    if (content.length <= 1) return true;
-  }
+
   return false;
 }
 
